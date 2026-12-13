@@ -19,7 +19,7 @@ from scripts.motifbench_harbor.run_parity_mini_swe_agent import (
 	format_mean_sem,
 	sample_sem,
 )
-from scripts.motifbench_harbor.tasks import MotifBenchAdapter
+from scripts.motifbench_harbor.tasks import PDF_TITLE, MotifBenchAdapter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HARBOR_PKG = REPO_ROOT / "scripts" / "motifbench_harbor"
@@ -142,13 +142,20 @@ def _oracle_predictions(task_dir: Path) -> dict[str, list[str]]:
 	return predictions
 
 
+def _as_object(value: object, label: str) -> dict[str, object]:
+	if not isinstance(value, dict):
+		raise TypeError(f"{label} must be an object")
+	return {str(key): item for key, item in cast(dict[object, object], value).items()}
+
+
+def _first_object(value: object, label: str) -> dict[str, object]:
+	if not isinstance(value, list) or not value:
+		raise TypeError(f"{label} must be a non-empty list")
+	return _as_object(cast(list[object], value)[0], label)
+
+
 def _per_query(details: object) -> dict[str, object]:
-	if not isinstance(details, dict):
-		raise TypeError("details must be an object")
-	per_query = details["per_query"]
-	if not isinstance(per_query, list) or not isinstance(per_query[0], dict):
-		raise TypeError("per_query must be a list of objects")
-	return {str(key): value for key, value in per_query[0].items()}
+	return _first_object(_as_object(details, "details")["per_query"], "per_query")
 
 
 def test_sample_sem_matches_harbor_definition() -> None:
@@ -156,6 +163,35 @@ def test_sample_sem_matches_harbor_definition() -> None:
 	assert format_mean_sem([1.0]) == "1.0000 ± undefined (n=1)"
 	assert sample_sem([1.0, 3.0]) == pytest.approx(1.0)
 	assert format_mean_sem([1.0, 3.0]) == "2.0000 ± 1.0000"
+
+
+def test_mini_swe_shell_matches_harbor_command_shape() -> None:
+	"""The upstream shell line follows Harbor 0.27.0 MiniSweAgent.run flag order."""
+	from scripts.motifbench_harbor.run_parity_mini_swe_agent import (
+		DEFAULT_MODEL,
+		DEFAULT_REASONING_EFFORT,
+		DEFAULT_TIMEOUT_SEC,
+		mini_swe_shell,
+	)
+
+	assert DEFAULT_MODEL == "openai/gpt-5.4-mini-2026-03-17"
+	assert DEFAULT_REASONING_EFFORT == "none"
+	assert DEFAULT_TIMEOUT_SEC == 1800
+	line = mini_swe_shell(
+		model=DEFAULT_MODEL,
+		instruction="'task'",
+		config_in_container="/tmp/mswea-config/custom.yaml",
+	)
+	assert line.startswith("(set -o pipefail) 2>/dev/null && set -o pipefail; ")
+	assert (
+		"mini-swe-agent --yolo --model=openai/gpt-5.4-mini-2026-03-17 --task='task' "
+		"--output=/logs/agent/mini-swe-agent.trajectory.json --cost-limit 1.0 "
+		"-c mini -c model.model_kwargs.timeout=3600 -c /tmp/mswea-config/custom.yaml "
+		"-c model.model_kwargs.reasoning_effort=none "
+		'-c "model.model_kwargs.api_key=$MINI_SWE_AGENT_MODEL_API_KEY_JSON" '
+		"-c model.model_kwargs.custom_llm_provider=openai -c model.model_class=litellm "
+		"--exit-immediately 2>&1 </dev/null | tee /logs/agent/mini-swe-agent.txt"
+	) in line
 
 
 def test_oracle_predictions_match_harbor_verifier(tmp_path: Path) -> None:
@@ -188,9 +224,7 @@ def test_oracle_predictions_match_harbor_verifier(tmp_path: Path) -> None:
 		harbor = _run_harbor_verifier(
 			ground_truth, pred_path, tmp_path / task_dir.name / "harbor"
 		)
-		harbor_reward = harbor["reward"]
-		if not isinstance(harbor_reward, dict):
-			raise TypeError("reward must be an object")
+		harbor_reward = _as_object(harbor["reward"], "reward")
 		_reward_close(cast(dict[str, object], upstream.reward), harbor_reward)
 		assert float(upstream.reward["reward"]) == pytest.approx(1.0)
 		assert int(upstream.reward["total_queries"]) == len(predictions)
@@ -214,6 +248,57 @@ def test_oracle_predictions_match_harbor_verifier(tmp_path: Path) -> None:
 		rel_tol=0.0,
 		abs_tol=1e-9,
 	)
+
+
+def test_agent_visible_files_do_not_name_benchmark(tmp_path: Path) -> None:
+	"""No agent-visible file of the 12 tasks mentions the benchmark name (anti-leakage)."""
+	import hashlib
+
+	# pypdf==7.1.1 is the version baked into the task image; the project env does not
+	# depend on it, so run with `uv run --with pypdf==7.1.1 pytest ...`.
+	PdfReader = pytest.importorskip("pypdf", minversion="7.1.1").PdfReader
+
+	adapter = MotifBenchAdapter(
+		tmp_path / "generated_tasks",
+		data_dir=env_data_dir(),
+		granularity="scene-group",
+		split="parity",
+		overwrite=True,
+	)
+	task_dirs = adapter.run()
+	assert len(task_dirs) == 12
+	needle = b"motifbench"
+	pdf_hashes: set[str] = set()
+	for task_dir in task_dirs:
+		visible = [
+			task_dir / "instruction.md",
+			*sorted((task_dir / "environment").rglob("*")),
+		]
+		for path in visible:
+			if path.is_file():
+				assert needle not in path.read_bytes().lower(), path
+		pdf_hashes.add(
+			hashlib.sha256(
+				(task_dir / "environment" / "macbeth.pdf").read_bytes()
+			).hexdigest()
+		)
+	assert len(pdf_hashes) == 1
+
+	cleaned = PdfReader(task_dirs[0] / "environment" / "macbeth.pdf", strict=True)
+	source = PdfReader(adapter._resolve_assets()["macbeth_full.pdf"], strict=True)
+	metadata = cleaned.metadata
+	assert metadata is not None and metadata.title == PDF_TITLE
+	for value in metadata.values():
+		assert "motifbench" not in str(value).lower()
+	xmp = cleaned.xmp_metadata
+	assert xmp is not None and xmp.dc_title == {"x-default": PDF_TITLE}
+	assert len(cleaned.pages) == len(source.pages) == 43
+	for cleaned_page, source_page in zip(cleaned.pages, source.pages, strict=True):
+		cleaned_contents = cleaned_page.get_contents()
+		source_contents = source_page.get_contents()
+		assert cleaned_contents is not None and source_contents is not None
+		assert cleaned_contents.get_data() == source_contents.get_data()
+		assert "motifbench" not in cleaned_page.extract_text().lower()
 
 
 def test_edge_cases_match_harbor_verifier(tmp_path: Path) -> None:
@@ -279,9 +364,7 @@ def test_edge_cases_match_harbor_verifier(tmp_path: Path) -> None:
 		harbor = _run_harbor_verifier(
 			ground_truth, pred_path, tmp_path / name / "harbor"
 		)
-		harbor_reward = harbor["reward"]
-		if not isinstance(harbor_reward, dict):
-			raise TypeError(name)
+		harbor_reward = _as_object(harbor["reward"], name)
 		_reward_close(cast(dict[str, object], upstream.reward), harbor_reward)
 		upstream_query = _per_query(upstream.details)
 		harbor_query = _per_query(harbor["details"])
@@ -322,9 +405,7 @@ def test_edge_cases_match_harbor_verifier(tmp_path: Path) -> None:
 		tmp_path / "missing" / "absent.json",
 		tmp_path / "missing" / "harbor",
 	)
-	missing_reward = missing_harbor["reward"]
-	if not isinstance(missing_reward, dict):
-		raise TypeError("missing reward")
+	missing_reward = _as_object(missing_harbor["reward"], "missing reward")
 	_reward_close(cast(dict[str, object], missing.reward), missing_reward)
 	assert float(missing.reward["reward"]) == pytest.approx(0.0)
 	assert missing.details["load_error"] is not None
@@ -335,9 +416,7 @@ def test_edge_cases_match_harbor_verifier(tmp_path: Path) -> None:
 	malformed_harbor = _run_harbor_verifier(
 		missing_gt, malformed_path, tmp_path / "malformed-harbor"
 	)
-	malformed_reward = malformed_harbor["reward"]
-	if not isinstance(malformed_reward, dict):
-		raise TypeError("malformed reward")
+	malformed_reward = _as_object(malformed_harbor["reward"], "malformed reward")
 	_reward_close(cast(dict[str, object], malformed.reward), malformed_reward)
 	assert float(malformed.reward["reward"]) == pytest.approx(0.0)
 	assert malformed.details["load_error"] is not None
@@ -427,14 +506,12 @@ def test_dry_run_stages_instruction_without_subprocess(
 	manifest = runner.run(argv)
 	assert manifest["agent_invoked"] is False
 	assert manifest["n_tasks"] == 1
-	tasks = manifest["tasks"]
-	if not isinstance(tasks, list) or not isinstance(tasks[0], dict):
-		raise TypeError("dry-run tasks must be a list of objects")
-	instruction = Path(str(tasks[0]["instruction_path"]))
+	first_task = _first_object(manifest["tasks"], "dry-run tasks")
+	instruction = Path(str(first_task["instruction_path"]))
 	text = instruction.read_text(encoding="utf-8")
-	assert text.startswith("# MotifBench:")
+	assert text.startswith("# Long-Document Literary Motif Recovery (")
 	assert "/app/macbeth.txt" in text
-	app_dir = Path(str(tasks[0]["app_dir"]))
+	app_dir = Path(str(first_task["app_dir"]))
 	for name in ("macbeth.txt", "macbeth.pdf", "motifs.json", "queries.json"):
 		assert (app_dir / name).is_file()
 	assert not (tmp_path / "result_original_trial1.json").exists()

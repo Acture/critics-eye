@@ -1,0 +1,5 @@
+# MotifBench Harbor parity: generated task files must be byte-identical to the
+# harbor-index/adapters output on every OS, so keep these sources LF-only.
+scripts/motifbench_harbor/** text eol=lf
+scripts/export_motifbench_harbor.py text eol=lf
+tests/test_motifbench_harbor_parity.py text eol=lf

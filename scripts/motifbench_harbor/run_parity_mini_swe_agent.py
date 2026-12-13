@@ -13,8 +13,9 @@ the adapter template.
 ``--mode oracle`` writes the critic gold lists and scores them.
 ``--mode dry-run`` stages that layout and prints the ``mini-swe-agent`` command
 without launching Docker. ``--mode mini-swe`` is the paid path and is never
-the default. It runs ``mini-swe-agent==2.2.8`` with ``openai/gpt-5.4-mini``
-inside a fresh container per task. ``OPENAI_API_KEY`` is taken from the
+the default. It runs ``mini-swe-agent==2.2.8`` with
+``openai/gpt-5.4-mini-2026-03-17`` (``reasoning_effort=none``) inside a fresh
+container per task. ``OPENAI_API_KEY`` is taken from the
 process environment and passed to Docker with ``-e OPENAI_API_KEY``; this
 module never writes the key.
 
@@ -32,6 +33,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -39,13 +41,13 @@ import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast, get_args
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
 	sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.motifbench_harbor.tasks import (
+from scripts.motifbench_harbor.tasks import (  # noqa: E402 - needs sys.path above
 	DEFAULT_HF_REPO,
 	DEFAULT_HF_REVISION,
 	Granularity,
@@ -54,10 +56,12 @@ from scripts.motifbench_harbor.tasks import (
 )
 
 AGENT_VERSION = "2.2.8"
-DEFAULT_MODEL = "openai/gpt-5.4-mini"
+DEFAULT_MODEL = "openai/gpt-5.4-mini-2026-03-17"
+DEFAULT_REASONING_EFFORT = "none"
 DEFAULT_IMAGE = f"motifbench-mini-swe-agent:{AGENT_VERSION}"
-DEFAULT_TIMEOUT_SEC = 1200
-DEFAULT_CONCURRENCY = 4
+DEFAULT_TIMEOUT_SEC = 1800
+DEFAULT_CONCURRENCY = 3
+CONTAINER_LABEL = "motifbench.parity=original"
 TRAJECTORY_NAME = "mini-swe-agent.trajectory.json"
 CONTAINER_TRAJECTORY = f"/logs/agent/{TRAJECTORY_NAME}"
 CONFIG_PATH = Path(__file__).resolve().parent / "mini_swe_agent.yaml"
@@ -89,13 +93,13 @@ def format_mean_sem(values: list[float]) -> str:
 	return f"{mean:.4f} ± {sem:.4f}"
 
 
-def format_mean_sem_ascii(values: list[float]) -> str:
-	"""Adapter JSON form of the sample mean and SEM."""
+def format_mean_sem_short(values: list[float]) -> str:
+	"""Adapter JSON form of the sample mean and SEM (bare mean for a single run)."""
 	mean = sum(values) / len(values) if values else 0.0
 	sem = sample_sem(values)
 	if sem is None:
 		return f"{mean:.4f}"
-	return f"{mean:.4f} +/- {sem:.4f}"
+	return f"{mean:.4f} ± {sem:.4f}"
 
 
 def scrub_text(text: str) -> str:
@@ -117,7 +121,12 @@ def scrub_tree(root: Path) -> int:
 	for path in paths:
 		if not path.is_file():
 			continue
-		if "app" in path.parts or path.suffix.lower() in {".pdf", ".pt", ".png", ".pyc"}:
+		if "app" in path.parts or path.suffix.lower() in {
+			".pdf",
+			".pt",
+			".png",
+			".pyc",
+		}:
 			continue
 		try:
 			raw = path.read_bytes()
@@ -176,14 +185,14 @@ def env_data_dir() -> Path | None:
 
 
 def _as_granularity(value: str) -> Granularity:
-	if value == "scene-group" or value == "act" or value == "query":
-		return value
+	if value in get_args(Granularity):
+		return cast(Granularity, value)
 	raise ValueError(f"Unsupported granularity: {value}")
 
 
 def _as_split(value: str) -> SplitMode:
-	if value == "full" or value == "parity":
-		return value
+	if value in get_args(SplitMode):
+		return cast(SplitMode, value)
 	raise ValueError(f"Unsupported split: {value}")
 
 
@@ -278,47 +287,80 @@ def oracle_predictions(task_dir: Path) -> dict[str, list[str]]:
 	return predictions
 
 
+def _config_flags(
+	*,
+	config_in_container: str,
+	reasoning_effort: str | None,
+	api_base: str | None,
+) -> str:
+	"""``-c`` flags in the order Harbor 0.27.0 ``MiniSweAgent.run`` emits them.
+
+	``-c mini``, the LiteLLM timeout, the shared YAML, ``reasoning_effort`` (top-level
+	model kwarg for chat completions), the API key from
+	``MINI_SWE_AGENT_MODEL_API_KEY_JSON`` (shell-expanded, never inlined), the
+	chat-completions provider and model class, then the optional ``api_base``.
+	"""
+	flags = f"-c mini -c model.model_kwargs.timeout=3600 -c {config_in_container} "
+	if reasoning_effort:
+		flags += (
+			f"-c model.model_kwargs.reasoning_effort={shlex_quote(reasoning_effort)} "
+		)
+	flags += (
+		'-c "model.model_kwargs.api_key=$MINI_SWE_AGENT_MODEL_API_KEY_JSON" '
+		"-c model.model_kwargs.custom_llm_provider=openai "
+		"-c model.model_class=litellm "
+	)
+	if api_base:
+		flags += f"-c {shlex_quote('model.model_kwargs.api_base=' + api_base)} "
+	return flags
+
+
 def mini_swe_shell(
 	*,
 	model: str,
 	instruction: str,
 	config_in_container: str,
+	reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
+	api_base: str | None = None,
 ) -> str:
-	"""Shell line Harbor's MiniSweAgent runs, including its LiteLLM timeout flag.
+	"""Shell line Harbor's MiniSweAgent runs (``--cost-limit`` is its CLI flag).
 
-	Harbor prepends ``-c mini``, sets ``model.model_kwargs.timeout=3600``,
-	then the shared YAML, then the API key from
-	``MINI_SWE_AGENT_MODEL_API_KEY_JSON`` (shell-expanded, never inlined),
-	then the chat-completions provider and model class. The YAML path is
-	the copy mounted into the container.
+	The YAML path is the copy mounted into the container; output goes through
+	``tee`` with stdin closed, exactly like Harbor.
 	"""
-	command = (
+	return (
+		# Harbor's exec_as_agent prefix, then the MiniSweAgent.run command.
+		"(set -o pipefail) 2>/dev/null && set -o pipefail; "
 		'if [ -f "$HOME/.local/bin/env" ]; then . "$HOME/.local/bin/env"; '
 		'else export PATH="$HOME/.local/bin:$PATH"; fi; '
-		f"mini-swe-agent --yolo --model={model} "
+		f"mini-swe-agent --yolo --model={shlex_quote(model)} "
 		f"--task={instruction} "
 		f"--output={CONTAINER_TRAJECTORY} "
 		"--cost-limit 1.0 "
-		"-c mini "
-		"-c model.model_kwargs.timeout=3600 "
-		f"-c {config_in_container} "
-		'-c "model.model_kwargs.api_key=$MINI_SWE_AGENT_MODEL_API_KEY_JSON" '
-		"-c model.model_kwargs.custom_llm_provider=openai "
-		"-c model.model_class=litellm "
-		"--exit-immediately"
+		+ _config_flags(
+			config_in_container=config_in_container,
+			reasoning_effort=reasoning_effort,
+			api_base=api_base,
+		)
+		+ "--exit-immediately 2>&1 </dev/null | tee /logs/agent/mini-swe-agent.txt"
 	)
-	return command
 
 
-def displayed_mini_swe_command(model: str) -> str:
+def displayed_mini_swe_command(
+	model: str,
+	reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
+	api_base: str | None = None,
+) -> str:
 	"""Command printed by dry-run. The task text is not inlined."""
 	return (
-		f"mini-swe-agent --yolo --model={model} --task=<instruction> "
-		f"--output={CONTAINER_TRAJECTORY} --cost-limit 1.0 -c mini "
-		"-c model.model_kwargs.timeout=3600 -c mini_swe_agent.yaml "
-		'-c "model.model_kwargs.api_key=$MINI_SWE_AGENT_MODEL_API_KEY_JSON" '
-		"-c model.model_kwargs.custom_llm_provider=openai "
-		"-c model.model_class=litellm --exit-immediately"
+		f"mini-swe-agent --yolo --model={shlex_quote(model)} --task=<instruction> "
+		f"--output={CONTAINER_TRAJECTORY} --cost-limit 1.0 "
+		+ _config_flags(
+			config_in_container="mini_swe_agent.yaml",
+			reasoning_effort=reasoning_effort,
+			api_base=api_base,
+		)
+		+ "--exit-immediately"
 	)
 
 
@@ -486,7 +528,7 @@ def _message_text(message: dict[str, object]) -> str:
 			if isinstance(item, str):
 				parts.append(item)
 			elif isinstance(item, dict):
-				text = item.get("text")
+				text = cast(dict[str, object], item).get("text")
 				if isinstance(text, str):
 					parts.append(text)
 		return "\n".join(parts)
@@ -522,7 +564,9 @@ def compare_prompt_prefixes(left: Path, right: Path) -> dict[str, object]:
 	rows: list[dict[str, object]] = []
 	matched = len(left_messages) == len(right_messages) == 2
 	for index, role in enumerate(("system", "user")):
-		left_text = left_messages[index]["content"] if index < len(left_messages) else ""
+		left_text = (
+			left_messages[index]["content"] if index < len(left_messages) else ""
+		)
 		right_text = (
 			right_messages[index]["content"] if index < len(right_messages) else ""
 		)
@@ -569,6 +613,9 @@ def _run_container(
 	work: Path,
 	model: str,
 	timeout_sec: int,
+	reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
+	api_base: str | None = None,
+	network: str | None = None,
 ) -> tuple[str | None, float]:
 	"""Run one fresh container. Returns ``(error, cost_usd)``."""
 	environment = task_dir / "environment"
@@ -577,19 +624,25 @@ def _run_container(
 	workspace.mkdir(parents=True, exist_ok=True)
 	agent_dir.mkdir(parents=True, exist_ok=True)
 	instruction = _instruction_text(task_dir / "instruction.md")
-	container_config = "/opt/motifbench/mini_swe_agent.yaml"
+	# Same in-container path Harbor writes its custom config to.
+	container_config = "/tmp/mswea-config/custom.yaml"
 	script = mini_swe_shell(
 		model=model,
 		instruction=shlex_quote(instruction),
 		config_in_container=shlex_quote(container_config),
+		reasoning_effort=reasoning_effort,
+		api_base=api_base,
 	)
-	name = f"mb-mswe-{uuid.uuid4().hex[:12]}"
+	name = f"motifbench-original-{task_dir.name}-{uuid.uuid4().hex[:8]}"
 	argv = [
 		"docker",
 		"run",
 		"--rm",
 		"--name",
 		name,
+		"--label",
+		CONTAINER_LABEL,
+		*(["--network", network] if network else []),
 		"--cpus",
 		"1",
 		"--memory",
@@ -619,8 +672,9 @@ def _run_container(
 		"-v",
 		f"{agent_dir.resolve()}:/logs/agent",
 		image,
+		# Harbor's docker exec wraps agent commands in non-login `bash -c`.
 		"bash",
-		"-lc",
+		"-c",
 		script,
 	]
 	log_path = work / "mini-swe-agent.txt"
@@ -662,8 +716,8 @@ def _run_container(
 
 
 def shlex_quote(value: str) -> str:
-	"""Quote one shell word. Local copy so the command string is explicit."""
-	return "'" + value.replace("'", "'\"'\"'") + "'"
+	"""Quote one shell word with ``shlex.quote``, as Harbor does."""
+	return shlex.quote(value)
 
 
 def _execute_task(
@@ -674,6 +728,9 @@ def _execute_task(
 	model: str,
 	image: str,
 	timeout_sec: int,
+	reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
+	api_base: str | None = None,
+	network: str | None = None,
 ) -> dict[str, object]:
 	work = trial_dir / task_dir.name
 	staged = stage_task(task_dir, work)
@@ -693,6 +750,9 @@ def _execute_task(
 				work=work,
 				model=model,
 				timeout_sec=timeout_sec,
+				reasoning_effort=reasoning_effort,
+				api_base=api_base,
+				network=network,
 			)
 		except (OSError, RuntimeError) as exc:
 			error = scrub_text(str(exc))
@@ -743,6 +803,19 @@ def run(argv: list[str] | None = None) -> dict[str, object]:
 	parser.add_argument("--task-ids", nargs="+", default=None)
 	parser.add_argument("--runs", type=int, default=1)
 	parser.add_argument("--model", default=DEFAULT_MODEL)
+	parser.add_argument(
+		"--reasoning-effort",
+		default=DEFAULT_REASONING_EFFORT,
+		help="Passed as model.model_kwargs.reasoning_effort (Harbor's reasoning_effort kwarg).",
+	)
+	parser.add_argument(
+		"--api-base",
+		default=None,
+		help="Optional model.model_kwargs.api_base (Harbor's model base URL), e.g. a request recorder.",
+	)
+	parser.add_argument(
+		"--network", default=None, help="Optional docker run --network."
+	)
 	parser.add_argument("--agent-version", default=AGENT_VERSION)
 	parser.add_argument("--image", default=DEFAULT_IMAGE)
 	parser.add_argument("--timeout-sec", type=int, default=DEFAULT_TIMEOUT_SEC)
@@ -802,7 +875,9 @@ def run(argv: list[str] | None = None) -> dict[str, object]:
 	for task_dir in task_dirs:
 		_check_instruction_identity(task_dir, args.harbor_root)
 
-	command = displayed_mini_swe_command(args.model)
+	command = displayed_mini_swe_command(
+		args.model, args.reasoning_effort or None, args.api_base
+	)
 	if args.mode == "dry-run":
 		staged_rows: list[dict[str, object]] = []
 		stage_root = output_dir / "staged"
@@ -864,6 +939,9 @@ def run(argv: list[str] | None = None) -> dict[str, object]:
 					model=args.model,
 					image=args.image,
 					timeout_sec=args.timeout_sec,
+					reasoning_effort=args.reasoning_effort or None,
+					api_base=args.api_base,
+					network=args.network,
 				)
 				for task_dir in task_dirs
 			]
@@ -907,13 +985,13 @@ def run(argv: list[str] | None = None) -> dict[str, object]:
 			for key, value in metrics.items()
 			if isinstance(value, (int, float)) and not isinstance(value, bool)
 		}
-		if "micro_hit_at_5" not in metrics:
+		if "micro_hit_at_5" not in last_metric:
 			raise RuntimeError(
 				f"Trial {run_index} did not produce micro Hit@5: {json.dumps(metrics)}"
 			)
-		per_run_micro.append(float(metrics["micro_hit_at_5"]))
-		if "macro_hit_at_5" in metrics:
-			per_run_macro.append(float(metrics["macro_hit_at_5"]))
+		per_run_micro.append(float(last_metric["micro_hit_at_5"]))
+		if "macro_hit_at_5" in last_metric:
+			per_run_macro.append(float(last_metric["macro_hit_at_5"]))
 
 	sem = sample_sem(per_run_micro)
 	summary: dict[str, object] = {
@@ -927,12 +1005,16 @@ def run(argv: list[str] | None = None) -> dict[str, object]:
 		"sample_sem": sem,
 		"sample_sem_defined": sem is not None,
 		"formatted": format_mean_sem(per_run_micro),
-		"formatted_ascii": format_mean_sem_ascii(per_run_micro),
+		"formatted_short": format_mean_sem_short(per_run_micro),
 		"per_run_micro_hit_at_5": per_run_micro,
 		"per_run_macro_hit_at_5": per_run_macro,
 		"macro_formatted": format_mean_sem(per_run_macro) if per_run_macro else None,
 		"agent_invoked": args.mode == "mini-swe",
 		"model": None if args.mode == "oracle" else args.model,
+		"reasoning_effort": None
+		if args.mode == "oracle"
+		else (args.reasoning_effort or None),
+		"timeout_sec": args.timeout_sec,
 		"agent_version": None if args.mode == "oracle" else args.agent_version,
 		"cost_usd": total_cost,
 		"trials": trial_paths,

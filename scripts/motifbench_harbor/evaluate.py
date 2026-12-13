@@ -427,8 +427,13 @@ def main(argv: list[str] | None = None) -> None:
 	summary = evaluate_tasks(args.tasks_root, args.predictions_root, args.output_dir)
 	metric = summary["metric"]
 	n_tasks = summary["n_tasks"]
-	micro = metric.get("micro_hit_at_5") if isinstance(metric, dict) else None
-	total = metric.get("total_queries") if isinstance(metric, dict) else None
+	metric_map: dict[str, object] = (
+		{str(key): value for key, value in metric.items()}
+		if isinstance(metric, dict)
+		else {}
+	)
+	micro = metric_map.get("micro_hit_at_5")
+	total = metric_map.get("total_queries")
 	if (
 		isinstance(micro, (int, float))
 		and not isinstance(micro, bool)

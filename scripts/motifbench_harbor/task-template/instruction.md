@@ -1,4 +1,4 @@
-# MotifBench: Long-Document Literary Motif Recovery ({task_title})
+# Long-Document Literary Motif Recovery ({task_title})
 
 Your task is to identify which recurring literary motifs from a fixed candidate inventory each target line in William Shakespeare's *Macbeth* participates in.
 
