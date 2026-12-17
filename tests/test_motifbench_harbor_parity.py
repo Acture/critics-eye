@@ -422,6 +422,33 @@ def test_edge_cases_match_harbor_verifier(tmp_path: Path) -> None:
 	assert malformed.details["load_error"] is not None
 
 
+def test_huge_integer_predictions_score_zero(tmp_path: Path) -> None:
+	valid_ids = [f"motif_{index}" for index in range(5)]
+	queries: list[dict[str, object]] = [
+		{"line_id": "ftln-0001", "citation": "1.1.1", "gold_motif_ids": ["motif_1"]},
+		{"line_id": "ftln-0002", "citation": "1.1.2", "gold_motif_ids": ["motif_2"]},
+	]
+	ground_truth = tmp_path / "tests" / "ground_truth.json"
+	_write_ground_truth(ground_truth, valid_ids, queries)
+	# CPython raises a plain ValueError past 4,300 integer digits.
+	pred_path = tmp_path / "predictions.json"
+	pred_path.write_text('{"unknown": ' + "1" * 4_301 + "}", encoding="utf-8")
+	upstream = score_paths(ground_truth, pred_path)
+	harbor = _run_harbor_verifier(ground_truth, pred_path, tmp_path / "harbor")
+	harbor_reward = _as_object(harbor["reward"], "huge integer reward")
+	_reward_close(cast(dict[str, object], upstream.reward), harbor_reward)
+	assert float(upstream.reward["reward"]) == pytest.approx(0.0)
+	assert upstream.reward["total_queries"] == len(queries)
+	assert str(upstream.details["load_error"]).startswith("Invalid JSON")
+
+	# Trusted ground-truth errors must fail loudly, not score zero.
+	huge_gt = tmp_path / "huge-gt" / "ground_truth.json"
+	huge_gt.parent.mkdir()
+	huge_gt.write_text('{"queries": [], "n": ' + "1" * 4_301 + "}", encoding="utf-8")
+	with pytest.raises(ValueError, match="Exceeds the limit"):
+		score_paths(huge_gt, pred_path)
+
+
 def test_metric_null_trial_fails_closed(tmp_path: Path) -> None:
 	jsonl = tmp_path / "rewards.jsonl"
 	jsonl.write_text('{"score_sum": 1.0, "total_queries": 2}\nnull\n', encoding="utf-8")

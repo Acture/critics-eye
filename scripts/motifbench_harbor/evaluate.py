@@ -58,7 +58,9 @@ def load_predictions(path: Path) -> tuple[dict[str, list[str]], str | None]:
 		return {}, f"Missing predictions file at {path}"
 	try:
 		raw = json.loads(path.read_text(encoding="utf-8"))
-	except (OSError, json.JSONDecodeError) as exc:
+	# ValueError covers JSONDecodeError, UnicodeDecodeError, and CPython's
+	# integer digit limit; it is caught only for agent input, not ground truth.
+	except (OSError, ValueError, RecursionError) as exc:
 		return {}, f"Invalid JSON in {path}: {exc}"
 	return parse_predictions(raw, str(path))
 
